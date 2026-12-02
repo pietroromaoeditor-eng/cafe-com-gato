@@ -1,0 +1,16 @@
+node_modules/
+.perfil-chrome/
+motor-v3/projetos/*/vozes/
+motor-v3/projetos/*/snaps/
+motor-v3/projetos/*/sons/
+motor-v3/projetos/*/*.wav
+motor-v3/projetos/*/*.mp4
+motor-v3/projetos/*/*.jpg
+motor-v3/projetos/*/timing.json
+motor-v3/projetos/*/envelope.json
+motor-v3/projetos/*/tempos.json
+motor-v3/projetos/*/shots.json
+motor-v3/projetos/*/filtro.txt
+motor-v3/projetos/*/medidas.md
+motor-v3/projetos/*/render.log
+*.log
