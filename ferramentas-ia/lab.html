@@ -1,0 +1,87 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<script type="importmap">
+{ "imports": {
+  "onnxruntime-web/webgpu": "/node_modules/@huggingface/transformers/node_modules/onnxruntime-web/dist/ort.webgpu.bundle.min.mjs",
+  "onnxruntime-common": "/node_modules/@huggingface/transformers/node_modules/onnxruntime-common/dist/esm/index.js",
+  "ort": "/node_modules/onnxruntime-web/dist/ort.wasm.bundle.min.mjs",
+  "transformers": "/node_modules/@huggingface/transformers/dist/transformers.web.js",
+  "tasks-vision": "/node_modules/@mediapipe/tasks-vision/vision_bundle.mjs"
+} }
+</script>
+</head><body>
+<canvas id="c"></canvas>
+<script type="module">
+// ================= LABORATÓRIO DE IA (tudo em WebAssembly dentro do Chrome) =================
+// Whisper (transcrição com tempo por palavra) · YuNet (rosto) · MediaPipe (mãos) · BEN2 (recorte) · Depth Anything (profundidade)
+import { pipeline, env, RawImage } from 'transformers';
+import * as ortY from 'ort';
+env.allowLocalModels = false; env.useBrowserCache = true;
+const cache = {};
+const loadImg = (url) => new Promise((r, j) => { const i = new Image(); i.crossOrigin = 'anonymous'; i.onload = () => r(i); i.onerror = j; i.src = url; });
+const toPngB64 = (cv) => { if (!cv.toDataURL) { const c2 = document.createElement('canvas'); c2.width = cv.width; c2.height = cv.height; c2.getContext('2d').drawImage(cv, 0, 0); cv = c2; } return cv.toDataURL('image/png').split(',')[1]; };
+
+// ---------- Whisper (equivalente ao WhisperX: transcrição + alinhamento por palavra) ----------
+async function transcrever(audioUrl, modelo = 'small', idioma = 'portuguese') {
+  const id = `onnx-community/whisper-${modelo}_timestamped`;
+  cache[id] ??= await pipeline('automatic-speech-recognition', id, { dtype: { encoder_model: 'fp32', decoder_model_merged: 'q4' }, device: 'wasm' });
+  const buf = new Float32Array(await (await fetch(audioUrl)).arrayBuffer());
+  const out = await cache[id](buf, { language: idioma, task: 'transcribe', return_timestamps: 'word', chunk_length_s: 30, stride_length_s: 5 });
+  return { texto: out.text, palavras: (out.chunks || []).map((c) => ({ w: c.text.trim(), t0: c.timestamp[0], t1: c.timestamp[1] })) };
+}
+// ---------- Depth Anything V2 ----------
+async function profundidade(imgUrl) {
+  const id = 'onnx-community/depth-anything-v2-small';
+  cache[id] ??= await pipeline('depth-estimation', id, { device: 'wasm', dtype: 'fp32' });
+  const out = await cache[id](await RawImage.fromURL(imgUrl));
+  const d = out.depth; const cv = document.createElement('canvas'); cv.width = d.width; cv.height = d.height;
+  const ctx = cv.getContext('2d'); const im = ctx.createImageData(d.width, d.height);
+  for (let i = 0; i < d.width * d.height; i++) { const v = d.data[i * d.channels]; im.data.set([v, v, v, 255], i * 4); }
+  ctx.putImageData(im, 0, 0); return { png: toPngB64(cv), w: d.width, h: d.height };
+}
+// ---------- BEN2 (remoção de fundo) ----------
+async function recorte(imgUrl) {
+  const id = 'onnx-community/BEN2-ONNX';
+  cache[id] ??= await pipeline('background-removal', id, { device: 'wasm', dtype: 'fp16' });
+  const out = await cache[id](imgUrl);
+  const r = Array.isArray(out) ? out[0] : out; const cv = r.toCanvas(); return { png: toPngB64(cv), w: cv.width, h: cv.height };
+}
+// ---------- MediaPipe Hands ----------
+let handLm;
+async function maos(imgUrl) {
+  if (!handLm) { const { FilesetResolver, HandLandmarker } = await import('tasks-vision'); const fs = await FilesetResolver.forVisionTasks('/node_modules/@mediapipe/tasks-vision/wasm'); handLm = await HandLandmarker.createFromOptions(fs, { baseOptions: { modelAssetPath: '/modelos/hand_landmarker.task', delegate: 'CPU' }, numHands: 4, runningMode: 'IMAGE' }); }
+  const img = await loadImg(imgUrl); const r = handLm.detect(img);
+  return { w: img.width, h: img.height, maos: r.landmarks.map((lm, i) => ({ lado: r.handedness[i]?.[0]?.categoryName, pontos: lm.map((p) => [+(p.x * img.width).toFixed(1), +(p.y * img.height).toFixed(1)]) })) };
+}
+// ---------- YuNet (detecção de rosto) ----------
+let yunet;
+async function rosto(imgUrl, limiar = 0.6) {
+  ortY.env.wasm.wasmPaths = '/node_modules/onnxruntime-web/dist/';
+  yunet ??= await ortY.InferenceSession.create('/modelos/yunet.onnx', { executionProviders: ['wasm'] });
+  const img = await loadImg(imgUrl);
+  const S = 640, sc = Math.min(S / img.width, S / img.height); const cv = document.createElement('canvas'); cv.width = S; cv.height = S;
+  const ctx = cv.getContext('2d'); ctx.fillStyle = '#000'; ctx.fillRect(0, 0, S, S); ctx.drawImage(img, 0, 0, img.width * sc, img.height * sc);
+  const px = ctx.getImageData(0, 0, S, S).data; const inp = new Float32Array(3 * S * S);
+  for (let i = 0; i < S * S; i++) { inp[i] = px[i * 4 + 2]; inp[S * S + i] = px[i * 4 + 1]; inp[2 * S * S + i] = px[i * 4]; } // BGR, 0..255
+  const outs = await yunet.run({ [yunet.inputNames[0]]: new ortY.Tensor('float32', inp, [1, 3, S, S]) });
+  const dets = [];
+  if (limiar === 'debug') return { nomes: Object.keys(outs), formas: Object.fromEntries(Object.entries(outs).map(([k, v]) => [k, v.dims])), maxCls: Math.max(...outs.cls_8.data), maxObj: Math.max(...outs.obj_8.data) };
+  for (const st of [8, 16, 32]) {
+    const cls = outs[`cls_${st}`].data, obj = outs[`obj_${st}`].data, bb = outs[`bbox_${st}`].data, kp = outs[`kps_${st}`].data; const cols = S / st;
+    for (let i = 0; i < cls.length; i++) {
+      const score = Math.sqrt(Math.max(0, Math.min(1, cls[i])) * Math.max(0, Math.min(1, obj[i]))); if (score < limiar) continue;
+      const r = Math.floor(i / cols), c = i % cols;
+      const cx = (c + bb[i * 4]) * st, cy = (r + bb[i * 4 + 1]) * st, w = Math.exp(bb[i * 4 + 2]) * st, h = Math.exp(bb[i * 4 + 3]) * st;
+      const pts = []; for (let k = 0; k < 5; k++) pts.push([(kp[i * 10 + k * 2] + c) * st / sc, (kp[i * 10 + k * 2 + 1] + r) * st / sc]);
+      dets.push({ score, box: [(cx - w / 2) / sc, (cy - h / 2) / sc, w / sc, h / sc], pontos: pts });
+    }
+  }
+  // NMS
+  dets.sort((a, b) => b.score - a.score); const keep = [];
+  const iou = (a, b) => { const [x1, y1, w1, h1] = a, [x2, y2, w2, h2] = b; const ix = Math.max(0, Math.min(x1 + w1, x2 + w2) - Math.max(x1, x2)), iy = Math.max(0, Math.min(y1 + h1, y2 + h2) - Math.max(y1, y2)); const I = ix * iy; return I / (w1 * h1 + w2 * h2 - I); };
+  for (const d of dets) if (!keep.some((k) => iou(k.box, d.box) > 0.3)) keep.push(d);
+  return { w: img.width, h: img.height, rostos: keep.map((d) => ({ score: +d.score.toFixed(3), box: d.box.map((v) => +v.toFixed(1)), pontos: d.pontos.map((p) => p.map((v) => +v.toFixed(1))) })) };
+}
+window.IA = { transcrever, profundidade, recorte, maos, rosto, pronto: true };
+</script>
+</body></html>
